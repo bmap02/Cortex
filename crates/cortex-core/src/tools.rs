@@ -153,12 +153,12 @@ pub fn execute(name: &str, a: &Value, ctx: &ToolContext) -> String {
         "write_file" => write_file(a),
         "patch_file" => patch_file(a),
         "list_dir" => list_dir(a),
-        "search_files" => search_files(a),
+        "search_files" => search_files(a, cancel),
         "run_shell" => run_shell(a["command"].as_str().unwrap_or(""), a["timeout_secs"].as_u64().unwrap_or(60), cancel),
         "run_python" => run_python(a, cancel),
         "calculator" => crate::calc::eval(a["expression"].as_str().unwrap_or(""))
             .map(|v| if v.fract() == 0.0 && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{v}") }),
-        "fetch_url" if cfg.allow_network => fetch_url(a),
+        "fetch_url" if cfg.allow_network => fetch_url(a, cancel),
         "fetch_url" => Err("network access is off (Cortex is offline by default). Run `cortex config set allow_network true` to enable.".into()),
         "remember" => remember(a, ctx),
         "recall" => recall(a, ctx),
@@ -303,7 +303,7 @@ fn human(b: u64) -> String {
     match b { 0..=1023 => format!("{b} B"), 1024..=1_048_575 => format!("{:.1} KB", b as f64 / 1024.0), _ => format!("{:.1} MB", b as f64 / 1_048_576.0) }
 }
 
-fn search_files(a: &Value) -> Result<String, String> {
+fn search_files(a: &Value, cancel: &CancelHandle) -> Result<String, String> {
     let re = regex::Regex::new(arg(a, "pattern")?).map_err(|e| e.to_string())?;
     let root = expand(a["path"].as_str().filter(|s| !s.is_empty()).unwrap_or("."));
     let glob = a["file_glob"].as_str().unwrap_or("").trim_start_matches('*').to_string();
@@ -313,6 +313,8 @@ fn search_files(a: &Value) -> Result<String, String> {
     let mut stack = vec![(root.clone(), root.is_dir())];
     while let Some((p, is_dir)) = stack.pop() {
         if hits.len() >= 100 { break; }
+        // a big tree without matches can take minutes: Ctrl-C stops it between files
+        if cancel.is_cancelled() { return Err("search stopped".into()); }
         if is_dir {
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             if p != root && SKIP_DIRS.contains(&name.as_str()) { continue; }
@@ -407,11 +409,26 @@ fn run_python(a: &Value, cancel: &CancelHandle) -> Result<String, String> {
     r
 }
 
-fn fetch_url(a: &Value) -> Result<String, String> {
-    let url = arg(a, "url")?;
-    let body = ureq::get(url).timeout(Duration::from_secs(20)).call().map_err(|e| e.to_string())?
-        .into_string().map_err(|e| e.to_string())?;
-    Ok(html_to_text(&body))
+fn fetch_url(a: &Value, cancel: &CancelHandle) -> Result<String, String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let url = arg(a, "url")?.to_string();
+    // The request runs on its own thread so Ctrl-C returns at once, even while a slow server
+    // hasn't answered yet. shortcut: an abandoned request keeps its thread until its own 20 s
+    // timeout ends it; make the request itself cancellable if that ever matters.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let body = ureq::get(&url).timeout(Duration::from_secs(20)).call().map_err(|e| e.to_string())
+            .and_then(|r| r.into_string().map_err(|e| e.to_string()));
+        let _ = tx.send(body);
+    });
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(body) => return body.map(|b| html_to_text(&b)),
+            Err(RecvTimeoutError::Timeout) if cancel.is_cancelled() => return Err("fetch stopped".into()),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("fetch failed".into()),
+        }
+    }
 }
 
 /// Crude HTML → text: drop scripts/styles/tags, decode common entities, collapse blank lines.
@@ -496,6 +513,24 @@ mod tests {
         assert!(list_dir(&json!({"path": format!(r"{root}\System32"), "depth": 2})).is_ok());
     }
     #[test]
+    fn ctrl_c_stops_search_and_fetch_at_once() {
+        let stopped = CancelHandle::new();
+        stopped.cancel();
+        let dir = std::env::temp_dir().join(format!("cortex_stop{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "needle\n").unwrap();
+        let err = search_files(&json!({"pattern": "needle", "path": dir.to_string_lossy()}), &stopped).unwrap_err();
+        assert_eq!(err, "search stopped");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // a server that accepts the connection and never answers: without the stop this waits 20 s
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        std::thread::spawn(move || { let _held = server.accept(); std::thread::sleep(Duration::from_secs(30)); });
+        let start = Instant::now();
+        assert_eq!(fetch_url(&json!({"url": url}), &stopped).unwrap_err(), "fetch stopped");
+        assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
+    }
+    #[test]
     fn search_does_not_follow_folder_links() {
         let dir = std::env::temp_dir().join(format!("cortex_loop{}", std::process::id()));
         std::fs::create_dir_all(dir.join("a")).unwrap();
@@ -508,7 +543,7 @@ mod tests {
         if linked {
             let args = json!({"pattern": "needle", "path": dir.to_string_lossy()});
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || { let _ = tx.send(search_files(&args)); });
+            std::thread::spawn(move || { let _ = tx.send(search_files(&args, &CancelHandle::new())); });
             let out = rx.recv_timeout(Duration::from_secs(10)).expect("search should finish").unwrap();
             assert_eq!(out.lines().count(), 1, "found once, not again through the link: {out}");
         } // creating links needs Developer Mode or admin on Windows; skip the check without it
@@ -567,7 +602,7 @@ mod tests {
         assert!(patch_file(&json!({"path": p, "old": "= 1", "new": "= 2"})).is_err());
         assert!(patch_file(&json!({"path": p, "old": "y = 1", "new": "y = 2"})).is_ok());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "x = 1\ny = 2\n");
-        assert!(search_files(&json!({"pattern": "y = 2", "path": dir.to_string_lossy()})).unwrap().contains("a.txt:2"));
+        assert!(search_files(&json!({"pattern": "y = 2", "path": dir.to_string_lossy()}), &CancelHandle::new()).unwrap().contains("a.txt:2"));
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
